@@ -35,10 +35,13 @@ import { createSupabaseClient } from '../lib/supabase';
 import {
   computeOwnMuxAnalytics,
   fetchOwnAnalyticsMetadata,
+  fetchOwnBatchFreshness,
   fetchOwnMeterReadingsPaginated,
   fetchOwnWalkaroundCountsPaginated,
+  formatWibDateTime,
   getPreviousMonth,
   type OwnCategoryFilter,
+  type OwnFreshnessMetadata,
   type OwnTxSiteRecord,
   type RawOwnMeterReading,
 } from '../lib/ownMuxAnalyticsService';
@@ -73,6 +76,9 @@ export default function OwnMuxDashboard({
   const [selectedSite, setSelectedSite] = useState('ALL');
   const [selectedCategory, setSelectedCategory] = useState<OwnCategoryFilter>('ALL');
   const [selectedEquipment, setSelectedEquipment] = useState('ALL');
+  const [includeOutliers, setIncludeOutliers] = useState<boolean>(false);
+  const [showOutlierTable, setShowOutlierTable] = useState<boolean>(false);
+  const [freshness, setFreshness] = useState<OwnFreshnessMetadata | null>(null);
 
   const [readings, setReadings] = useState<RawOwnMeterReading[]>([]);
   const [walkaroundCounts, setWalkaroundCounts] = useState<Map<string, number>>(new Map());
@@ -139,7 +145,7 @@ export default function OwnMuxDashboard({
       const prevMonth = getPreviousMonth(selectedMonth);
       const hasPrev = Boolean(prevMonth && months.includes(prevMonth));
 
-      const [curR, curW] = await Promise.all([
+      const [curR, curW, curFresh] = await Promise.all([
         fetchOwnMeterReadingsPaginated(client, {
           periodMonth: selectedMonth,
           siteCodes: targetSiteCodes,
@@ -155,10 +161,15 @@ export default function OwnMuxDashboard({
           periodMonth: selectedMonth,
           siteCodes: targetSiteCodes,
         }),
+        fetchOwnBatchFreshness(client, {
+          periodMonth: selectedMonth,
+          siteCodes: targetSiteCodes,
+        }),
       ]);
       if (reqId !== requestIdRef.current) return;
       setReadings(curR);
       setWalkaroundCounts(curW);
+      setFreshness(curFresh);
 
       if (hasPrev && prevMonth) {
         setLoadingMsg(`Memuat pembanding ${prevMonth}...`);
@@ -213,6 +224,7 @@ export default function OwnMuxDashboard({
         previousWalkaroundCountBySite: prevWalkaroundCounts,
         categoryFilter: selectedCategory,
         equipmentKeyFilter: selectedEquipment,
+        includeOutliers,
       }),
     [
       selectedMonth,
@@ -224,8 +236,17 @@ export default function OwnMuxDashboard({
       prevWalkaroundCounts,
       selectedCategory,
       selectedEquipment,
+      includeOutliers,
     ]
   );
+
+  const effectiveFreshness = useMemo<OwnFreshnessMetadata | null>(() => {
+    if (!freshness) return null;
+    return {
+      ...freshness,
+      outlierCount: Math.max(freshness.outlierCount, analytics.kpi.outlierCount),
+    };
+  }, [freshness, analytics.kpi.outlierCount]);
 
   const filteredAnomalies = useMemo(
     () => (anomalyFilter === 'ALL' ? analytics.anomalies : analytics.anomalies.filter((a) => a.anomalyType === anomalyFilter)),
@@ -272,6 +293,23 @@ export default function OwnMuxDashboard({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <label
+              className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-200 transition hover:border-amber-500/40"
+              title="Secara default KPI & grafik memakai clean_value (tanpa outlier). Aktifkan untuk audit nilai mentah."
+            >
+              <input
+                type="checkbox"
+                checked={includeOutliers}
+                onChange={(e) => setIncludeOutliers(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-amber-500 focus:ring-amber-500"
+              />
+              <span>Include Outlier</span>
+              {analytics.outliers.length > 0 && (
+                <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                  {analytics.outliers.length}
+                </span>
+              )}
+            </label>
             <button
               type="button"
               disabled={isLoading}
@@ -291,6 +329,8 @@ export default function OwnMuxDashboard({
                   siteCode: selectedSite,
                   category: selectedCategory,
                   equipmentLabel: eqLabel,
+                  freshness: effectiveFreshness,
+                  includeOutliers,
                 })
               }
               className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
@@ -310,6 +350,8 @@ export default function OwnMuxDashboard({
                     siteCode: selectedSite,
                     category: selectedCategory,
                     equipmentLabel: eqLabel,
+                    freshness: effectiveFreshness,
+                    includeOutliers,
                   });
                 } finally {
                   setIsExportingPptx(false);
@@ -407,7 +449,124 @@ export default function OwnMuxDashboard({
             {errorMsg}
           </div>
         )}
+
+        {/* Freshness & Source Metadata Strip */}
+        {effectiveFreshness && (
+          <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl border border-slate-800 bg-slate-950/70 px-3.5 py-2 text-[11px] text-slate-400">
+            <span>
+              Last Uploaded:{' '}
+              <strong className="text-slate-200">
+                {effectiveFreshness.lastUploadedAt
+                  ? `${formatWibDateTime(effectiveFreshness.lastUploadedAt)} WIB`
+                  : '-'}
+              </strong>
+            </span>
+            <span>&bull;</span>
+            <span className="truncate">
+              Source:{' '}
+              <strong className="font-mono text-slate-200">
+                {effectiveFreshness.sourceFilename ?? '-'}
+              </strong>
+            </span>
+            <span>&bull;</span>
+            <span>
+              Rows:{' '}
+              <strong className="text-teal-300">
+                {effectiveFreshness.rowCount.toLocaleString('id-ID')}
+              </strong>
+            </span>
+            <span>&bull;</span>
+            <span>
+              Outliers:{' '}
+              <strong
+                className={
+                  analytics.outliers.length > 0 ? 'text-amber-300' : 'text-emerald-300'
+                }
+              >
+                {analytics.outliers.length.toLocaleString('id-ID')}
+              </strong>{' '}
+              ({includeOutliers ? 'termasuk di KPI' : 'dikecualikan dari KPI'})
+            </span>
+          </div>
+        )}
       </section>
+
+      {/* Outlier & Sanity Guard Banner */}
+      {analytics.outliers.length > 0 && (
+        <section className="rounded-2xl border border-amber-500/35 bg-amber-500/5 p-4 shadow-lg">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              <div className="text-xs">
+                <p className="font-semibold text-amber-200">
+                  Outlier &amp; Sanity Guard: {analytics.outliers.length.toLocaleString('id-ID')}{' '}
+                  pembacaan di luar rentang wajar terdeteksi (mis. C/N di luar 0–45 dB)
+                </p>
+                <p className="mt-0.5 text-[11px] text-amber-300/80">
+                  {includeOutliers
+                    ? 'Mode Audit aktif: nilai outlier sedang disertakan dalam rata-rata KPI & grafik tren.'
+                    : 'KPI rata-rata, median, min/max, dan grafik tren menggunakan clean_value (outlier dikecualikan otomatis).'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowOutlierTable((v) => !v)}
+              className="rounded-lg border border-amber-500/30 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25"
+            >
+              {showOutlierTable ? 'Sembunyikan Daftar Outlier' : 'Lihat Daftar Outlier'}
+            </button>
+          </div>
+
+          {showOutlierTable && (
+            <div className="mt-3 overflow-x-auto rounded-xl border border-amber-500/20">
+              <table className="min-w-full divide-y divide-slate-800 text-left text-xs">
+                <thead className="bg-slate-950/90 text-slate-400">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">Waktu (WIB)</th>
+                    <th className="px-3 py-2 font-medium">Site</th>
+                    <th className="px-3 py-2 font-medium">Perangkat</th>
+                    <th className="px-3 py-2 font-medium">Parameter</th>
+                    <th className="px-3 py-2 font-medium">Nilai Asli</th>
+                    <th className="px-3 py-2 font-medium">Alasan Sanity Guard</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70 bg-slate-950/60">
+                  {analytics.outliers.slice(0, 50).map((o) => (
+                    <tr key={o.id} className="hover:bg-slate-900/60">
+                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-slate-300">
+                        {o.wibTime}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2">
+                        <span className="font-mono font-semibold text-teal-300">{o.siteCode}</span>
+                        <span className="ml-1.5 text-slate-400">{o.cityName}</span>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 text-slate-300">
+                        <span className="font-mono text-slate-200">{o.eqCode}</span>
+                        {o.deviceModel && (
+                          <span className="ml-1 text-[11px] text-slate-400">· {o.deviceModel}</span>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 text-slate-300">
+                        {o.parameterName}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 font-mono font-semibold text-amber-300">
+                        {o.rawValue}
+                      </td>
+                      <td className="px-3 py-2 text-[11px] text-slate-400">{o.reason}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {analytics.outliers.length > 50 && (
+                <p className="bg-slate-950/80 px-3 py-1.5 text-[11px] text-slate-400">
+                  Menampilkan 50 outlier terbaru dari {analytics.outliers.length.toLocaleString('id-ID')} total outlier.
+                </p>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* KPI Cards */}
       <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-8">
@@ -424,6 +583,11 @@ export default function OwnMuxDashboard({
                 : `${kpi.txForwardPowerAvg} W`
               : '-'}
           </p>
+          <p className="mt-0.5 text-[10px] text-slate-400">
+            Med: {kpi.txForwardPowerMedian !== null ? kpi.txForwardPowerMedian : '-'} &bull;{' '}
+            {kpi.txForwardPowerMin !== null ? kpi.txForwardPowerMin : '-'}–
+            {kpi.txForwardPowerMax !== null ? kpi.txForwardPowerMax : '-'}
+          </p>
         </div>
         <div className="rounded-xl border border-orange-500/25 bg-orange-500/5 p-3.5">
           <p className="text-[11px] text-orange-300">TX Max Temp</p>
@@ -436,11 +600,20 @@ export default function OwnMuxDashboard({
           <p className="mt-1 text-xl font-bold text-sky-200">
             {kpi.cnAvg !== null ? `${kpi.cnAvg} dB` : '-'}
           </p>
+          <p className="mt-0.5 text-[10px] text-slate-400">
+            Med: {kpi.cnMedian !== null ? kpi.cnMedian : '-'} &bull;{' '}
+            {kpi.cnMin !== null ? kpi.cnMin : '-'}–{kpi.cnMax !== null ? kpi.cnMax : '-'}
+          </p>
         </div>
         <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/5 p-3.5">
           <p className="text-[11px] text-indigo-300">IRD SQ Avg</p>
           <p className="mt-1 text-xl font-bold text-indigo-200">
             {kpi.signalQualityAvg !== null ? `${kpi.signalQualityAvg}%` : '-'}
+          </p>
+          <p className="mt-0.5 text-[10px] text-slate-400">
+            Med: {kpi.signalQualityMedian !== null ? `${kpi.signalQualityMedian}%` : '-'} &bull;{' '}
+            {kpi.signalQualityMin !== null ? `${kpi.signalQualityMin}` : '-'}–
+            {kpi.signalQualityMax !== null ? `${kpi.signalQualityMax}%` : '-'}
           </p>
         </div>
         <div className="rounded-xl border border-amber-500/25 bg-amber-500/5 p-3.5">

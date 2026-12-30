@@ -1,9 +1,11 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import PptxGenJS from 'pptxgenjs';
-import type {
-  OwnDashboardAnalyticsResult,
-  OwnSiteExecutiveReport,
+import {
+  formatWibDateTime,
+  type OwnDashboardAnalyticsResult,
+  type OwnFreshnessMetadata,
+  type OwnSiteExecutiveReport,
 } from './ownMuxAnalyticsService';
 
 export interface OwnReportContext {
@@ -12,6 +14,8 @@ export interface OwnReportContext {
   siteCode: string;
   category: string;
   equipmentLabel: string;
+  freshness?: OwnFreshnessMetadata | null;
+  includeOutliers?: boolean;
 }
 
 // Palet warna persis mengikuti `Analisa_Peralatan Operasional Stasiun Transmisi_Jakarta.pptx`
@@ -123,36 +127,45 @@ export function exportOwnMuxToPdf(
   const { kpi, infraSummary } = analytics;
 
   doc.setFillColor(15, 23, 42);
-  doc.rect(0, 0, 297, 25, 'F');
+  doc.rect(0, 0, 297, 30, 'F');
   doc.setTextColor(255, 255, 255);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(15);
-  doc.text('Analisa Peralatan Operasional Stasiun Transmisi (Mux Sendiri)', 14, 11);
+  doc.text('Analisa Peralatan Operasional Stasiun Transmisi (Mux Sendiri)', 14, 10);
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9);
-  doc.setTextColor(148, 163, 184);
+  doc.setFontSize(8.5);
+  doc.setTextColor(203, 213, 225);
   doc.text(
     sanitizeReportText(
       `Periode: ${ctx.periodMonth} | Kota: ${ctx.cityName} | Site: ${ctx.siteCode} | Kategori: ${ctx.category} | Perangkat: ${ctx.equipmentLabel}`
     ),
     14,
-    19
+    17
+  );
+  doc.setFontSize(8);
+  doc.setTextColor(148, 163, 184);
+  doc.text(
+    sanitizeReportText(
+      `Last Uploaded: ${ctx.freshness?.lastUploadedAt ? `${formatWibDateTime(ctx.freshness.lastUploadedAt)} WIB` : '-'} | Source: ${ctx.freshness?.sourceFilename ?? '-'} | Rows: ${ctx.freshness?.rowCount ?? kpi.walkaroundLogs} | Outliers: ${analytics.outliers.length} (${ctx.includeOutliers ? 'Include Outlier' : 'Clean Value'})`
+    ),
+    14,
+    24
   );
 
   doc.setTextColor(15, 23, 42);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11);
-  doc.text('1. Ringkasan KPI Operasional & Infrastruktur (TX, MUX, IRD, Encoder, Cooling, UPS, Genset, PLN)', 14, 34);
+  doc.text('1. Ringkasan KPI Operasional & Infrastruktur (TX, MUX, IRD, Encoder, Cooling, UPS, Genset, PLN)', 14, 38);
 
   autoTable(doc, {
-    startY: 38,
+    startY: 42,
     margin: { left: 14, right: 14 },
     head: [['Subsistem / Metrik', `Nilai (${ctx.periodMonth})`]],
     body: [
       ['Walkaround Logs', fmt(kpi.walkaroundLogs)],
-      ['TX Forward Power Avg / Reflected Max / Max Temp', `${fmt(kpi.txForwardPowerAvg, ' W')} / ${fmt(kpi.txReflectedPowerMax)} / ${fmt(kpi.txMaxTemp, ' deg C')}`],
+      ['TX Forward Power Avg / Median (Min-Max) / Reflected Max / Max Temp', `${fmt(kpi.txForwardPowerAvg, ' W')} / Med ${fmt(kpi.txForwardPowerMedian, ' W')} (${fmt(kpi.txForwardPowerMin)}-${fmt(kpi.txForwardPowerMax)}) / Ref ${fmt(kpi.txReflectedPowerMax)} / ${fmt(kpi.txMaxTemp, ' deg C')}`],
       ['Pendingin TX: Inlet / Outlet / Room Temp Avg / Pressure Avg', `${fmt(infraSummary.cooling.inletTempAvg, ' C')} / ${fmt(infraSummary.cooling.outletTempAvg, ' C')} / ${fmt(infraSummary.cooling.roomTempAvg, ' C')} / ${fmt(infraSummary.cooling.pressureAvg, ' bar')}`],
-      ['IRD: C/N Avg (Min-Max) / Signal Quality Avg', `${fmt(kpi.cnAvg, ' dB')} (${fmt(kpi.cnMin)}-${fmt(kpi.cnMax)}) / ${fmt(kpi.signalQualityAvg, '%')}`],
+      ['IRD: C/N Avg / Med (Min-Max) / Signal Quality Avg / Med (Min-Max)', `${fmt(kpi.cnAvg, ' dB')} / Med ${fmt(kpi.cnMedian, ' dB')} (${fmt(kpi.cnMin)}-${fmt(kpi.cnMax)}) | SQ ${fmt(kpi.signalQualityAvg, '%')} / Med ${fmt(kpi.signalQualityMedian, '%')} (${fmt(kpi.signalQualityMin)}-${fmt(kpi.signalQualityMax)}%)`],
       ['Encoder & MUX: Bitrate Avg / Unlock / Alarm / V-A NOK / MUX Fault', `${fmt(kpi.muxBitrateAvg, ' Mbps')} / ${kpi.totalUnlock} / ${kpi.totalEncoderAlarm} / ${kpi.totalVideoAudioNok} / ${kpi.muxFaultCount}`],
       ['UPS: Output Volt Avg / Battery Bus Avg / Freq (Min-Max) / Load Avg', `${fmt(infraSummary.ups.outputVoltAvg, ' V')} / ${fmt(infraSummary.ups.batteryVoltAvg, ' V')} / ${fmt(infraSummary.ups.freqMin)}-${fmt(infraSummary.ups.freqMax)} Hz / ${fmt(infraSummary.ups.loadAvg, ' kVA')}`],
       ['Genset: Stock BBM Min / Running Hours Max / Engine Temp Max', `${fmt(infraSummary.genset.bbmMin, ' L')} / ${fmt(infraSummary.genset.runningHoursMax, ' Jam')} / ${fmt(infraSummary.genset.engineTempMax, ' C')}`],
@@ -257,10 +270,11 @@ function buildJakartaStyleSiteDeck(
   // SLIDE 1: RINGKASAN UTAMA (4 Kartu KPI Hijau + Temuan Utama)
   // -------------------------------------------------------------------------
   const s1 = pptx.addSlide();
+  const freshnessSub = `Last Uploaded: ${ctx.freshness?.lastUploadedAt ? `${formatWibDateTime(ctx.freshness.lastUploadedAt)} WIB` : '-'} | Source: ${ctx.freshness?.sourceFilename ?? '-'} | Rows: ${ctx.freshness?.rowCount ?? exec.walkaroundCount} | Outliers: ${analytics.outliers.length} (${ctx.includeOutliers ? 'Include Outlier' : 'Clean Value'})`;
   addJakartaHeader(
     s1,
     `Analisa Peralatan Operasional Stasiun Transmisi ${exec.cityName}`,
-    `${exec.cityName} - ${exec.siteCode}${exec.isSfn ? ' (SFN)' : ''} - ${exec.dateStart ?? ctx.periodMonth} s/d ${exec.dateEnd ?? ctx.periodMonth} - ${exec.walkaroundCount} pencatatan - ${equipmentSummaryLine || 'Source: TOMS'}`
+    `${exec.cityName} - ${exec.siteCode}${exec.isSfn ? ' (SFN)' : ''} - ${exec.dateStart ?? ctx.periodMonth} s/d ${exec.dateEnd ?? ctx.periodMonth} - ${equipmentSummaryLine || 'TOMS'} | ${freshnessSub}`
   );
 
   const txFwdDisplay =

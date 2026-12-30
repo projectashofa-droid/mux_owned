@@ -32,6 +32,120 @@ export interface ParsedOwnWalkaroundLog {
   rowNumber: number;
 }
 
+export interface MetricSanityResult {
+  cleanValue: number | null;
+  isOutlier: boolean;
+  reason: string | null;
+}
+
+/**
+ * Validasi rentang wajar parameter TOMS (Outlier & Sanity Guard):
+ * - C/N (dB) / MER: 0 s/d 45 dB
+ * - Signal Quality / Strength (%): 0 s/d 100%
+ * - Bitrate (Mbps): 0 s/d 100 Mbps
+ * - Suhu (°C): -20 s/d 150 °C
+ * - Frekuensi Listrik (Hz, non-RF): 40 s/d 65 Hz
+ * - Cooling Pressure (bar): 0 s/d 15 bar
+ * - Discrete Status (Input/Encoder/Video/Audio): 0 s/d 10
+ */
+export function evaluateMetricSanity(
+  parameterName: string,
+  numericValue: number | null,
+  unit?: string | null
+): MetricSanityResult {
+  if (numericValue === null || !Number.isFinite(numericValue)) {
+    return { cleanValue: null, isOutlier: false, reason: null };
+  }
+
+  const p = normalizeMetricLabel(parameterName);
+  const u = (unit ?? '').trim().toLowerCase();
+
+  if (/\b(?:c\s*\/\s*n|cn|c\/n\s*margin|mer)\b/i.test(p) && !/cn\s*lock/i.test(p)) {
+    if (numericValue < 0 || numericValue > 45) {
+      return {
+        cleanValue: null,
+        isOutlier: true,
+        reason: `C/N di luar rentang wajar 0–45 dB (nilai: ${numericValue})`,
+      };
+    }
+    return { cleanValue: numericValue, isOutlier: false, reason: null };
+  }
+
+  if (
+    /signal\s*quality|sig\.?\s*qual|kualitas\s*sinyal|\bsq\b/i.test(p) ||
+    ((/signal\s*strength|sig\.?\s*str/i.test(p) || u === '%') && !/dbm|dbuv|dbµv/i.test(`${p} ${u}`))
+  ) {
+    if (numericValue < 0 || numericValue > 100) {
+      return {
+        cleanValue: null,
+        isOutlier: true,
+        reason: `${p} di luar rentang wajar 0–100% (nilai: ${numericValue})`,
+      };
+    }
+    return { cleanValue: numericValue, isOutlier: false, reason: null };
+  }
+
+  if (/bitrate|bit\s*rate/i.test(p)) {
+    const isKbps = /kbps/i.test(`${p} ${u}`);
+    const maxVal = isKbps ? 100000 : 100;
+    if (numericValue < 0 || numericValue > maxVal) {
+      return {
+        cleanValue: null,
+        isOutlier: true,
+        reason: `Bitrate di luar rentang wajar 0–${maxVal} ${isKbps ? 'kbps' : 'Mbps'} (nilai: ${numericValue})`,
+      };
+    }
+    return { cleanValue: numericValue, isOutlier: false, reason: null };
+  }
+
+  if (/\b(?:temp|temperature|suhu)\b/i.test(p) && !/alarm|status/i.test(p)) {
+    if (numericValue < -20 || numericValue > 150) {
+      return {
+        cleanValue: null,
+        isOutlier: true,
+        reason: `Suhu di luar rentang wajar -20–150°C (nilai: ${numericValue})`,
+      };
+    }
+    return { cleanValue: numericValue, isOutlier: false, reason: null };
+  }
+
+  if (/\b(?:freq|frequency|frekuensi)\b/i.test(p) && !/mhz|ghz|khz|rf|carrier/i.test(`${p} ${u}`)) {
+    if (numericValue > 0 && (numericValue < 40 || numericValue > 65)) {
+      return {
+        cleanValue: null,
+        isOutlier: true,
+        reason: `Frekuensi listrik di luar rentang wajar 40–65 Hz (nilai: ${numericValue})`,
+      };
+    }
+    return { cleanValue: numericValue, isOutlier: false, reason: null };
+  }
+
+  if (/cooling\s*pressure|tekanan.*bar|\bpressure\b.*\bbar\b/i.test(`${p} ${u}`)) {
+    if (numericValue < 0 || numericValue > 15) {
+      return {
+        cleanValue: null,
+        isOutlier: true,
+        reason: `Cooling pressure di luar rentang wajar 0–15 bar (nilai: ${numericValue})`,
+      };
+    }
+    return { cleanValue: numericValue, isOutlier: false, reason: null };
+  }
+
+  if (
+    /input(?:[-_\s]*\d+)?\s*status|encoder\s*status|^(?:video|audio)(?:[-_\s]*\d*)?$/i.test(p)
+  ) {
+    if (numericValue < 0 || numericValue > 10 || !Number.isInteger(numericValue)) {
+      return {
+        cleanValue: null,
+        isOutlier: true,
+        reason: `Status diskrit ${p} tidak valid (nilai: ${numericValue})`,
+      };
+    }
+  }
+
+  return { cleanValue: numericValue, isOutlier: false, reason: null };
+}
+
 export interface ParsedOwnMeterReading {
   siteCode: string;
   periodMonth: string;
@@ -42,6 +156,9 @@ export interface ParsedOwnMeterReading {
   parameterName: string;
   unit: string | null;
   numericValue: number | null;
+  cleanValue: number | null;
+  isOutlier: boolean;
+  outlierReason: string | null;
   textValue: string | null;
   rawValue: string;
 }
@@ -62,6 +179,7 @@ export interface ParsedOwnMuxLogsheet {
   meterReadings: ParsedOwnMeterReading[];
   totalRows: number;
   totalReadings: number;
+  outlierCount: number;
   warnings: string[];
 }
 
@@ -711,6 +829,7 @@ export function parseOwnMuxLogsheetBuffer(
 
       const eqCode = col.eqCode!;
       const parameterName = col.parameterName!;
+      const sanity = evaluateMetricSanity(parameterName, numericValue, col.unit ?? null);
       readingMap.set(`${siteCode}::${normalizedIso}::${eqCode}::${parameterName}`, {
         siteCode,
         periodMonth: rowPeriod,
@@ -721,6 +840,9 @@ export function parseOwnMuxLogsheetBuffer(
         parameterName,
         unit: col.unit ?? null,
         numericValue,
+        cleanValue: sanity.cleanValue,
+        isOutlier: sanity.isOutlier,
+        outlierReason: sanity.reason,
         textValue,
         rawValue,
       });
@@ -735,10 +857,16 @@ export function parseOwnMuxLogsheetBuffer(
   const walkaroundLogs = Array.from(walkaroundMap.values());
   const meterReadings = Array.from(readingMap.values());
   const equipmentBlocks = Array.from(equipmentMap.values());
+  const outlierCount = meterReadings.reduce((acc, r) => acc + (r.isOutlier ? 1 : 0), 0);
   const status: 'completed' | 'empty' = walkaroundLogs.length === 0 ? 'empty' : 'completed';
 
   if (status === 'empty') {
     warnings.push(`File ${siteCode} memiliki 0 baris walkaround; dicatat dengan status "empty".`);
+  }
+  if (outlierCount > 0) {
+    warnings.push(
+      `Terdeteksi ${outlierCount} nilai outlier di luar rentang wajar (ditandai is_outlier=true; nilai asli tetap disimpan di raw_value).`
+    );
   }
 
   return {
@@ -757,6 +885,7 @@ export function parseOwnMuxLogsheetBuffer(
     meterReadings,
     totalRows: walkaroundLogs.length,
     totalReadings: meterReadings.length,
+    outlierCount,
     warnings,
   };
 }

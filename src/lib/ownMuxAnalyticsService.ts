@@ -3,6 +3,7 @@ import { formatSupabaseError } from './ownMuxIngestService';
 import {
   classifyOwnMuxCategory,
   convertTxPowerToWatts,
+  evaluateMetricSanity,
   getTxForwardPowerPriority,
   isExcludedOwnMuxSite,
   type OwnMuxCategory,
@@ -25,8 +26,35 @@ export interface RawOwnMeterReading {
   equipment_category: OwnMuxCategory;
   parameter_name: string;
   unit: string | null;
+  raw_value?: string | null;
   numeric_value: number | null;
+  clean_value?: number | null;
+  is_outlier?: boolean | null;
+  outlier_reason?: string | null;
   text_value: string | null;
+}
+
+export interface OwnOutlierRecord {
+  id: string;
+  loggedAt: string;
+  wibTime: string;
+  siteCode: string;
+  cityName: string;
+  eqCode: string;
+  deviceModel: string;
+  category: OwnMuxCategory;
+  parameterName: string;
+  rawValue: string;
+  numericValue: number | null;
+  reason: string;
+}
+
+export interface OwnFreshnessMetadata {
+  lastUploadedAt: string | null;
+  sourceFilename: string | null;
+  rowCount: number;
+  outlierCount: number;
+  batchCount: number;
 }
 
 export interface OwnEquipmentOption {
@@ -41,20 +69,28 @@ export interface OwnEquipmentOption {
 export interface OwnKpiSummary {
   walkaroundLogs: number;
   txForwardPowerAvg: number | null;
+  txForwardPowerMedian: number | null;
+  txForwardPowerMin: number | null;
+  txForwardPowerMax: number | null;
   txReflectedPowerMax: number | null;
   txMaxTemp: number | null;
   muxBitrateAvg: number | null;
   muxFaultCount: number;
   cnAvg: number | null;
+  cnMedian: number | null;
   cnMin: number | null;
   cnMax: number | null;
   signalQualityAvg: number | null;
+  signalQualityMedian: number | null;
+  signalQualityMin: number | null;
+  signalQualityMax: number | null;
   totalUnlock: number;
   totalEncoderAlarm: number;
   totalVideoAudioNok: number;
   totalBitrateAnomalies: number;
   upsFreqAnomalyCount: number;
   gensetMinBbm: number | null;
+  outlierCount: number;
 }
 
 export interface TxPowerTrendPoint {
@@ -282,6 +318,7 @@ export interface OwnDashboardAnalyticsResult {
   periodMonth: string;
   previousMonth: string | null;
   hasPreviousMonthData: boolean;
+  includeOutliers: boolean;
   kpi: OwnKpiSummary;
   previousKpi: OwnKpiSummary | null;
   infraSummary: InfraSummary;
@@ -293,6 +330,7 @@ export interface OwnDashboardAnalyticsResult {
   coolingTrend: CoolingTrendPoint[];
   dailyEvents: DailyEventPoint[];
   anomalies: OwnAnomalyRecord[];
+  outliers: OwnOutlierRecord[];
   siteRecommendations: OwnSiteRecommendation[];
   executiveReports: OwnSiteExecutiveReport[];
   equipmentOptions: OwnEquipmentOption[];
@@ -401,31 +439,49 @@ async function fetchSingleSiteReadings(
   const pageSize = 1000;
   const rows: RawOwnMeterReading[] = [];
   let from = 0;
+  let useExtendedCols = true;
+
+  const fullCols =
+    'site_code, period_month, logged_at, eq_code, device_model, equipment_category, parameter_name, unit, raw_value, numeric_value, clean_value, is_outlier, outlier_reason, text_value';
+  const baseCols =
+    'site_code, period_month, logged_at, eq_code, device_model, equipment_category, parameter_name, unit, numeric_value, text_value';
 
   while (true) {
     const page = await withFetchRetry(async () => {
       // Menggunakan index (period_month, site_code, logged_at) tanpa sort kolom tambahan agar bebas timeout 57014
-      let query = supabase
-        .from('own_meter_readings')
-        .select(
-          'site_code, period_month, logged_at, eq_code, device_model, equipment_category, parameter_name, unit, numeric_value, text_value'
-        )
-        .eq('period_month', periodMonth)
-        .eq('site_code', siteCode)
-        .order('logged_at', { ascending: true })
-        .range(from, from + pageSize - 1);
+      const buildQuery = (cols: string) => {
+        let query = supabase
+          .from('own_meter_readings')
+          .select(cols)
+          .eq('period_month', periodMonth)
+          .eq('site_code', siteCode)
+          .order('logged_at', { ascending: true })
+          .range(from, from + pageSize - 1);
 
-      if (category && category !== 'ALL') {
-        query = query.eq('equipment_category', category);
+        if (category && category !== 'ALL') {
+          query = query.eq('equipment_category', category);
+        }
+        return query;
+      };
+
+      let { data, error } = await buildQuery(useExtendedCols ? fullCols : baseCols);
+      if (
+        error &&
+        useExtendedCols &&
+        (error.code === '42703' || /column|schema cache/i.test(error.message ?? ''))
+      ) {
+        useExtendedCols = false;
+        const retry = await buildQuery(baseCols);
+        data = retry.data;
+        error = retry.error;
       }
 
-      const { data, error } = await query;
       if (error) {
         throw new Error(
           `[own_meter_readings.select ${siteCode} range ${from}] ${formatSupabaseError(error)}`
         );
       }
-      return (data ?? []) as RawOwnMeterReading[];
+      return (data ?? []) as unknown as RawOwnMeterReading[];
     });
 
     rows.push(...page);
@@ -435,6 +491,63 @@ async function fetchSingleSiteReadings(
   }
 
   return rows;
+}
+
+export async function fetchOwnBatchFreshness(
+  supabase: SupabaseClient,
+  options: { periodMonth: string; siteCodes: string[] }
+): Promise<OwnFreshnessMetadata> {
+  if (!options.siteCodes.length) {
+    return { lastUploadedAt: null, sourceFilename: null, rowCount: 0, outlierCount: 0, batchCount: 0 };
+  }
+
+  const buildQuery = (withOutlierCol: boolean) =>
+    supabase
+      .from('own_upload_batches')
+      .select(
+        withOutlierCol
+          ? 'file_name, uploaded_at, processed_at, total_rows, outlier_count'
+          : 'file_name, uploaded_at, processed_at, total_rows'
+      )
+      .eq('period_month', options.periodMonth)
+      .in('site_code', options.siteCodes)
+      .order('uploaded_at', { ascending: false });
+
+  let { data, error } = await buildQuery(true);
+  if (error && (error.code === '42703' || /column|schema cache/i.test(error.message ?? ''))) {
+    const retry = await buildQuery(false);
+    data = retry.data;
+    error = retry.error;
+  }
+
+  if (error || !data || data.length === 0) {
+    return { lastUploadedAt: null, sourceFilename: null, rowCount: 0, outlierCount: 0, batchCount: 0 };
+  }
+
+  const rows = data as unknown as Array<{
+    file_name: string;
+    uploaded_at: string | null;
+    processed_at: string | null;
+    total_rows: number | null;
+    outlier_count?: number | null;
+  }>;
+
+  const latest = rows[0];
+  let rowCount = 0;
+  let outlierCount = 0;
+  for (const r of rows) {
+    rowCount += r.total_rows ?? 0;
+    outlierCount += r.outlier_count ?? 0;
+  }
+
+  return {
+    lastUploadedAt: latest.processed_at ?? latest.uploaded_at ?? null,
+    sourceFilename:
+      rows.length === 1 ? latest.file_name : `${latest.file_name} (+${rows.length - 1} file)`,
+    rowCount,
+    outlierCount,
+    batchCount: rows.length,
+  };
 }
 
 export async function fetchOwnMeterReadingsPaginated(
@@ -526,6 +639,7 @@ export function computeOwnMuxAnalytics(params: {
   previousWalkaroundCountBySite?: Map<string, number>;
   categoryFilter: OwnCategoryFilter;
   equipmentKeyFilter: string;
+  includeOutliers?: boolean;
 }): OwnDashboardAnalyticsResult {
   const {
     periodMonth,
@@ -537,6 +651,7 @@ export function computeOwnMuxAnalytics(params: {
     previousWalkaroundCountBySite = new Map(),
     categoryFilter,
     equipmentKeyFilter,
+    includeOutliers = false,
   } = params;
 
   const siteMap = new Map<string, OwnTxSiteRecord>();
@@ -603,6 +718,7 @@ export function computeOwnMuxAnalytics(params: {
   ) => {
     let txFwdSum = 0;
     let txFwdN = 0;
+    const txFwdValues: number[] = [];
     let txRefMax: number | null = null;
     let txTempMax: number | null = null;
     let muxBrSum = 0;
@@ -610,30 +726,57 @@ export function computeOwnMuxAnalytics(params: {
     let muxFaultCount = 0;
     let cnSum = 0;
     let cnN = 0;
+    const cnValues: number[] = [];
     let cnMin: number | null = null;
     let cnMax: number | null = null;
     let sqSum = 0;
     let sqN = 0;
+    const sqValues: number[] = [];
+    let sqMin: number | null = null;
+    let sqMax: number | null = null;
     let totalUnlock = 0;
     let totalEncoderAlarm = 0;
     let totalVideoAudioNok = 0;
     let totalBitrateAnomalies = 0;
     let upsFreqAnomalyCount = 0;
     let gensetMinBbm: number | null = null;
+    let outlierCount = 0;
+    const outliers: OwnOutlierRecord[] = [];
+
+    const resolveSanity = (r: RawOwnMeterReading) => {
+      if (typeof r.is_outlier === 'boolean') {
+        return {
+          isOutlier: r.is_outlier,
+          reason: r.outlier_reason ?? null,
+          effectiveVal: includeOutliers
+            ? r.numeric_value
+            : r.is_outlier
+              ? null
+              : (r.clean_value ?? r.numeric_value),
+        };
+      }
+      const sanity = evaluateMetricSanity(r.parameter_name, r.numeric_value, r.unit);
+      return {
+        isOutlier: sanity.isOutlier,
+        reason: sanity.reason,
+        effectiveVal: includeOutliers ? r.numeric_value : sanity.cleanValue,
+      };
+    };
 
     // Median bitrate per series & prioritas tertinggi label TX Fwd Power per site
     // Prioritas: 1 = Combine/Combined Output Power, 2 = Forward Power, 3 = Output Power
     const brSamples = new Map<string, number[]>();
     const bestTxFwdPriorityBySite = new Map<string, 1 | 2 | 3>();
     for (const r of rows) {
-      if (r.numeric_value !== null && r.numeric_value > 0 && /bitrate/i.test(r.parameter_name)) {
+      const { effectiveVal } = resolveSanity(r);
+      if (effectiveVal !== null && effectiveVal > 0 && /bitrate/i.test(r.parameter_name)) {
         const k = `${r.site_code}::${r.eq_code}::${r.parameter_name}`;
         const arr = brSamples.get(k) ?? [];
-        arr.push(r.numeric_value);
+        arr.push(effectiveVal);
         brSamples.set(k, arr);
       }
       const rCat = eqMap.get(`${r.eq_code}::${r.device_model}`)?.category ?? r.equipment_category ?? 'OTHER';
-      if (rCat === 'TX' && r.numeric_value !== null) {
+      if (rCat === 'TX' && effectiveVal !== null) {
         const prio = getTxForwardPowerPriority(r.parameter_name);
         if (prio !== null) {
           const curBest = bestTxFwdPriorityBySite.get(r.site_code);
@@ -726,11 +869,37 @@ export function computeOwnMuxAnalytics(params: {
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
       const cat = eqMap.get(`${r.eq_code}::${r.device_model}`)?.category ?? r.equipment_category ?? 'OTHER';
-      const val = r.numeric_value;
+      const sanity = resolveSanity(r);
+      const val = sanity.effectiveVal;
       const pName = r.parameter_name;
       const city = siteMap.get(r.site_code)?.city_name ?? r.site_code;
       const day = formatWibDateOnly(r.logged_at);
       const st = ensureSite(r.site_code);
+
+      if (sanity.isOutlier) {
+        outlierCount += 1;
+        if (collectDetails) {
+          outliers.push({
+            id: `out-${i}`,
+            loggedAt: r.logged_at,
+            wibTime: formatWibDateTime(r.logged_at),
+            siteCode: r.site_code,
+            cityName: city,
+            eqCode: r.eq_code,
+            deviceModel: r.device_model,
+            category: cat,
+            parameterName: pName,
+            rawValue:
+              r.raw_value ??
+              (r.numeric_value !== null ? String(r.numeric_value) : (r.text_value ?? '-')),
+            numericValue: r.numeric_value,
+            reason: sanity.reason ?? 'Nilai di luar rentang wajar parameter',
+          });
+        }
+        if (!includeOutliers) {
+          continue;
+        }
+      }
 
       // TX metrics — menggunakan prioritas: 1) Combine/Combined Output Power, 2) Forward Power, 3) Output Power
       if (cat === 'TX' && val !== null) {
@@ -740,6 +909,7 @@ export function computeOwnMuxAnalytics(params: {
           const wattsVal = convertTxPowerToWatts(val, pName, r.unit);
           txFwdSum += wattsVal;
           txFwdN += 1;
+          txFwdValues.push(wattsVal);
           st.txFwdSum += wattsVal;
           st.txFwdN += 1;
           if (collectDetails) {
@@ -839,6 +1009,7 @@ export function computeOwnMuxAnalytics(params: {
       if (val !== null && /\b(?:c\s*\/\s*n|cn)\b/i.test(pName) && !/lock/i.test(pName)) {
         cnSum += val;
         cnN += 1;
+        cnValues.push(val);
         cnMin = cnMin === null ? val : Math.min(cnMin, val);
         cnMax = cnMax === null ? val : Math.max(cnMax, val);
         st.cnSum += val;
@@ -870,6 +1041,9 @@ export function computeOwnMuxAnalytics(params: {
       if (val !== null && /signal\s*quality/i.test(pName)) {
         sqSum += val;
         sqN += 1;
+        sqValues.push(val);
+        sqMin = sqMin === null ? val : Math.min(sqMin, val);
+        sqMax = sqMax === null ? val : Math.max(sqMax, val);
         st.sqSum += val;
         st.sqN += 1;
         if (collectDetails) {
@@ -1171,20 +1345,28 @@ export function computeOwnMuxAnalytics(params: {
     const kpi: OwnKpiSummary = {
       walkaroundLogs: totalLogs,
       txForwardPowerAvg: txFwdN > 0 ? round2(txFwdSum / txFwdN) : null,
+      txForwardPowerMedian: txFwdValues.length > 0 ? round2(computeMedian(txFwdValues)) : null,
+      txForwardPowerMin: txFwdValues.length > 0 ? round2(Math.min(...txFwdValues)) : null,
+      txForwardPowerMax: txFwdValues.length > 0 ? round2(Math.max(...txFwdValues)) : null,
       txReflectedPowerMax: txRefMax !== null ? round2(txRefMax) : null,
       txMaxTemp: txTempMax !== null ? round2(txTempMax) : null,
       muxBitrateAvg: muxBrN > 0 ? round2(muxBrSum / muxBrN) : null,
       muxFaultCount,
       cnAvg: cnN > 0 ? round2(cnSum / cnN) : null,
+      cnMedian: cnValues.length > 0 ? round2(computeMedian(cnValues)) : null,
       cnMin: cnMin !== null ? round2(cnMin) : null,
       cnMax: cnMax !== null ? round2(cnMax) : null,
       signalQualityAvg: sqN > 0 ? round2(sqSum / sqN) : null,
+      signalQualityMedian: sqValues.length > 0 ? round2(computeMedian(sqValues)) : null,
+      signalQualityMin: sqMin !== null ? round2(sqMin) : null,
+      signalQualityMax: sqMax !== null ? round2(sqMax) : null,
       totalUnlock,
       totalEncoderAlarm,
       totalVideoAudioNok,
       totalBitrateAnomalies,
       upsFreqAnomalyCount,
       gensetMinBbm: gensetMinBbm !== null ? round2(gensetMinBbm) : null,
+      outlierCount,
     };
 
     const txTrend: TxPowerTrendPoint[] = Array.from(txBucket.values())
@@ -1209,6 +1391,7 @@ export function computeOwnMuxAnalytics(params: {
 
     const dailyEvents = Array.from(dailyMap.values()).sort((a, b) => a.dateLabel.localeCompare(b.dateLabel));
     anomalies.sort((a, b) => b.loggedAt.localeCompare(a.loggedAt));
+    outliers.sort((a, b) => b.loggedAt.localeCompare(a.loggedAt));
 
     const allSiteCodes = Array.from(new Set([...siteStats.keys(), ...walkMap.keys()])).sort();
     const siteRecommendations: OwnSiteRecommendation[] = allSiteCodes.map((sc) => {
@@ -1614,6 +1797,7 @@ export function computeOwnMuxAnalytics(params: {
       coolingTrend,
       dailyEvents,
       anomalies,
+      outliers,
       siteRecommendations,
       executiveReports,
     };
@@ -1627,6 +1811,7 @@ export function computeOwnMuxAnalytics(params: {
     periodMonth,
     previousMonth,
     hasPreviousMonthData: hasPrev,
+    includeOutliers,
     kpi: cur.kpi,
     previousKpi: prev?.kpi ?? null,
     infraSummary: cur.infraSummary,
@@ -1638,6 +1823,7 @@ export function computeOwnMuxAnalytics(params: {
     coolingTrend: cur.coolingTrend,
     dailyEvents: cur.dailyEvents,
     anomalies: cur.anomalies,
+    outliers: cur.outliers,
     siteRecommendations: cur.siteRecommendations,
     executiveReports: cur.executiveReports,
     equipmentOptions,

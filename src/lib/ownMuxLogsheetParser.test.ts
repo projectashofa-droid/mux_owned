@@ -3,6 +3,7 @@ import * as XLSX from 'xlsx';
 import {
   classifyOwnMuxCategory,
   convertTxPowerToWatts,
+  evaluateMetricSanity,
   getTxForwardPowerPriority,
   isExcludedOwnMuxSite,
   normalizeNumericValue,
@@ -107,5 +108,16 @@ describe('TX Fwd Avg priority mapping & Kendari exclusion', () => {
     expect(isExcludedOwnMuxSite('TX-KND-001', 'Kendari')).toBe(true);
     expect(isExcludedOwnMuxSite('TX-XXX-001', 'Kendari')).toBe(true);
     expect(isExcludedOwnMuxSite('TX-SBY-001', 'Surabaya')).toBe(false);
+  });
+
+  it('flags C/N outside 0-45 dB and Signal Quality > 100% as outliers in Own Mux parser', () => {
+    expect(evaluateMetricSanity('C/N (dB)', 18.2, 'dB').isOutlier).toBe(false);
+    const badCn = evaluateMetricSanity('C/N (dB)', 1520, 'dB');
+    expect(badCn.isOutlier).toBe(true);
+    expect(badCn.cleanValue).toBeNull();
+
+    const badSq = evaluateMetricSanity('Signal Quality (%)', 145, '%');
+    expect(badSq.isOutlier).toBe(true);
+    expect(badSq.cleanValue).toBeNull();
   });
 });
