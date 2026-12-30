@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertOctagon,
   AlertTriangle,
@@ -85,6 +85,7 @@ export default function OwnMuxDashboard({
   const [isExportingPptx, setIsExportingPptx] = useState(false);
   const [anomalyFilter, setAnomalyFilter] = useState('ALL');
   const [anomalyPage, setAnomalyPage] = useState(1);
+  const requestIdRef = useRef(0);
   const PAGE_SIZE = 20;
 
   const loadMeta = useCallback(async () => {
@@ -129,6 +130,7 @@ export default function OwnMuxDashboard({
 
   const loadData = useCallback(async () => {
     if (!isConfigured || !selectedMonth || targetSiteCodes.length === 0) return;
+    const reqId = ++requestIdRef.current;
     setIsLoading(true);
     setErrorMsg(null);
     setLoadingMsg(`Memuat own_meter_readings ${selectedMonth}...`);
@@ -142,16 +144,19 @@ export default function OwnMuxDashboard({
           periodMonth: selectedMonth,
           siteCodes: targetSiteCodes,
           category: selectedCategory,
-          onProgress: (n, siteInfo) =>
+          onProgress: (n, siteInfo) => {
+            if (reqId !== requestIdRef.current) return;
             setLoadingMsg(
               `Memuat ${selectedMonth}${siteInfo ? ` · ${siteInfo}` : ''}... ${n.toLocaleString('id-ID')} readings`
-            ),
+            );
+          },
         }),
         fetchOwnWalkaroundCountsPaginated(client, {
           periodMonth: selectedMonth,
           siteCodes: targetSiteCodes,
         }),
       ]);
+      if (reqId !== requestIdRef.current) return;
       setReadings(curR);
       setWalkaroundCounts(curW);
 
@@ -168,6 +173,7 @@ export default function OwnMuxDashboard({
             siteCodes: targetSiteCodes,
           }),
         ]);
+        if (reqId !== requestIdRef.current) return;
         setPrevReadings(pR);
         setPrevWalkaroundCounts(pW);
       } else {
@@ -175,10 +181,13 @@ export default function OwnMuxDashboard({
         setPrevWalkaroundCounts(new Map());
       }
     } catch (err) {
+      if (reqId !== requestIdRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setIsLoading(false);
-      setLoadingMsg('');
+      if (reqId === requestIdRef.current) {
+        setIsLoading(false);
+        setLoadingMsg('');
+      }
     }
   }, [isConfigured, selectedMonth, supabaseUrl, supabaseAnonKey, targetSiteCodes, selectedCategory, months]);
 
@@ -409,7 +418,11 @@ export default function OwnMuxDashboard({
         <div className="rounded-xl border border-teal-500/25 bg-teal-500/5 p-3.5">
           <p className="text-[11px] text-teal-300">TX Fwd Avg</p>
           <p className="mt-1 text-xl font-bold text-teal-200">
-            {kpi.txForwardPowerAvg !== null ? `${kpi.txForwardPowerAvg} W` : '-'}
+            {kpi.txForwardPowerAvg !== null
+              ? kpi.txForwardPowerAvg >= 1000
+                ? `${(kpi.txForwardPowerAvg / 1000).toFixed(2)} kW`
+                : `${kpi.txForwardPowerAvg} W`
+              : '-'}
           </p>
         </div>
         <div className="rounded-xl border border-orange-500/25 bg-orange-500/5 p-3.5">

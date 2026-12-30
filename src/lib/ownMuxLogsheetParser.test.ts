@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import * as XLSX from 'xlsx';
 import {
   classifyOwnMuxCategory,
+  convertTxPowerToWatts,
+  getTxForwardPowerPriority,
+  isExcludedOwnMuxSite,
   normalizeNumericValue,
   normalizeWibTimestamp,
   parseOwnMuxLogsheetBuffer,
@@ -74,5 +77,35 @@ describe('parseOwnMuxLogsheetBuffer', () => {
     expect(parsed.walkaroundLogs[0].operatorName).toBe('operator1');
     expect(parsed.equipmentBlocks.map((b) => b.category)).toEqual(['MUX', 'TX', 'PLN']);
     expect(parsed.totalReadings).toBe(5);
+  });
+});
+
+describe('TX Fwd Avg priority mapping & Kendari exclusion', () => {
+  it('enforces priority 1 Combine/Combined Output Power > 2 Forward Power > 3 Output Power and ignores generic Output labels', () => {
+    expect(getTxForwardPowerPriority('Combine Output Power (kW)')).toBe(1);
+    expect(getTxForwardPowerPriority('  combined   output  power (W) ')).toBe(1);
+    expect(getTxForwardPowerPriority('Forward Power (kW)')).toBe(2);
+    expect(getTxForwardPowerPriority('Forward power (W)')).toBe(2);
+    expect(getTxForwardPowerPriority('Output Power (W)')).toBe(3);
+    expect(getTxForwardPowerPriority('Output   power (kW)')).toBe(3);
+
+    // Must NOT match non-power or per-PA/per-TX sub-labels
+    expect(getTxForwardPowerPriority('Exciter Output (%)')).toBeNull();
+    expect(getTxForwardPowerPriority('PA-1 Output (W)')).toBeNull();
+    expect(getTxForwardPowerPriority('Output Bitrate (mbps)')).toBeNull();
+    expect(getTxForwardPowerPriority('TX A Output Power (kW)')).toBeNull();
+    expect(getTxForwardPowerPriority('Exciter Forward Power (dBm)')).toBeNull();
+  });
+
+  it('converts kW to Watts accurately', () => {
+    expect(convertTxPowerToWatts(20.19, 'Combine Output Power (kW)', 'kW')).toBe(20190);
+    expect(convertTxPowerToWatts(2.16, 'Forward Power (kW)', 'kW')).toBe(2160);
+    expect(convertTxPowerToWatts(816, 'Output Power (W)', 'W')).toBe(816);
+  });
+
+  it('excludes Kendari (TX-KND) from Own Mux', () => {
+    expect(isExcludedOwnMuxSite('TX-KND-001', 'Kendari')).toBe(true);
+    expect(isExcludedOwnMuxSite('TX-XXX-001', 'Kendari')).toBe(true);
+    expect(isExcludedOwnMuxSite('TX-SBY-001', 'Surabaya')).toBe(false);
   });
 });

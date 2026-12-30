@@ -1,6 +1,12 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { formatSupabaseError } from './ownMuxIngestService';
-import { classifyOwnMuxCategory, type OwnMuxCategory } from './ownMuxLogsheetParser';
+import {
+  classifyOwnMuxCategory,
+  convertTxPowerToWatts,
+  getTxForwardPowerPriority,
+  isExcludedOwnMuxSite,
+  type OwnMuxCategory,
+} from './ownMuxLogsheetParser';
 
 export type OwnCategoryFilter = 'ALL' | OwnMuxCategory;
 
@@ -359,10 +365,30 @@ export async function fetchOwnAnalyticsMetadata(supabase: SupabaseClient): Promi
     .sort()
     .reverse();
 
+  const filteredSites = ((siteRows ?? []) as OwnTxSiteRecord[]).filter(
+    (s) => !isExcludedOwnMuxSite(s.site_code, s.city_name)
+  );
+
   return {
-    sites: (siteRows ?? []) as OwnTxSiteRecord[],
+    sites: filteredSites,
     months,
   };
+}
+
+async function withFetchRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTransient = /failed to fetch|network|timeout|502|503|504|520|429|ECONNRESET|Load failed/i.test(msg);
+      if (!isTransient || attempt === maxAttempts) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 450 * attempt));
+    }
+  }
+  throw lastErr;
 }
 
 async function fetchSingleSiteReadings(
@@ -377,29 +403,31 @@ async function fetchSingleSiteReadings(
   let from = 0;
 
   while (true) {
-    // Menggunakan index (period_month, site_code, logged_at) tanpa sort kolom tambahan agar bebas timeout 57014
-    let query = supabase
-      .from('own_meter_readings')
-      .select(
-        'site_code, period_month, logged_at, eq_code, device_model, equipment_category, parameter_name, unit, numeric_value, text_value'
-      )
-      .eq('period_month', periodMonth)
-      .eq('site_code', siteCode)
-      .order('logged_at', { ascending: true })
-      .range(from, from + pageSize - 1);
+    const page = await withFetchRetry(async () => {
+      // Menggunakan index (period_month, site_code, logged_at) tanpa sort kolom tambahan agar bebas timeout 57014
+      let query = supabase
+        .from('own_meter_readings')
+        .select(
+          'site_code, period_month, logged_at, eq_code, device_model, equipment_category, parameter_name, unit, numeric_value, text_value'
+        )
+        .eq('period_month', periodMonth)
+        .eq('site_code', siteCode)
+        .order('logged_at', { ascending: true })
+        .range(from, from + pageSize - 1);
 
-    if (category && category !== 'ALL') {
-      query = query.eq('equipment_category', category);
-    }
+      if (category && category !== 'ALL') {
+        query = query.eq('equipment_category', category);
+      }
 
-    const { data, error } = await query;
-    if (error) {
-      throw new Error(
-        `[own_meter_readings.select ${siteCode} range ${from}] ${formatSupabaseError(error)}`
-      );
-    }
+      const { data, error } = await query;
+      if (error) {
+        throw new Error(
+          `[own_meter_readings.select ${siteCode} range ${from}] ${formatSupabaseError(error)}`
+        );
+      }
+      return (data ?? []) as RawOwnMeterReading[];
+    });
 
-    const page = (data ?? []) as RawOwnMeterReading[];
     rows.push(...page);
     onChunk?.(page.length);
     if (page.length < pageSize) break;
@@ -556,6 +584,8 @@ export function computeOwnMuxAnalytics(params: {
 
   const applyFilter = (rows: RawOwnMeterReading[]) =>
     rows.filter((r) => {
+      const siteInfo = siteMap.get(r.site_code);
+      if (isExcludedOwnMuxSite(r.site_code, siteInfo?.city_name)) return false;
       const key = `${r.eq_code}::${r.device_model}`;
       const cat = eqMap.get(key)?.category ?? r.equipment_category ?? 'OTHER';
       if (categoryFilter !== 'ALL' && cat !== categoryFilter) return false;
@@ -591,14 +621,26 @@ export function computeOwnMuxAnalytics(params: {
     let upsFreqAnomalyCount = 0;
     let gensetMinBbm: number | null = null;
 
-    // Median bitrate per series
+    // Median bitrate per series & prioritas tertinggi label TX Fwd Power per site
+    // Prioritas: 1 = Combine/Combined Output Power, 2 = Forward Power, 3 = Output Power
     const brSamples = new Map<string, number[]>();
+    const bestTxFwdPriorityBySite = new Map<string, 1 | 2 | 3>();
     for (const r of rows) {
       if (r.numeric_value !== null && r.numeric_value > 0 && /bitrate/i.test(r.parameter_name)) {
         const k = `${r.site_code}::${r.eq_code}::${r.parameter_name}`;
         const arr = brSamples.get(k) ?? [];
         arr.push(r.numeric_value);
         brSamples.set(k, arr);
+      }
+      const rCat = eqMap.get(`${r.eq_code}::${r.device_model}`)?.category ?? r.equipment_category ?? 'OTHER';
+      if (rCat === 'TX' && r.numeric_value !== null) {
+        const prio = getTxForwardPowerPriority(r.parameter_name);
+        if (prio !== null) {
+          const curBest = bestTxFwdPriorityBySite.get(r.site_code);
+          if (curBest === undefined || prio < curBest) {
+            bestTxFwdPriorityBySite.set(r.site_code, prio);
+          }
+        }
       }
     }
     const brMedian = new Map<string, number>();
@@ -690,20 +732,23 @@ export function computeOwnMuxAnalytics(params: {
       const day = formatWibDateOnly(r.logged_at);
       const st = ensureSite(r.site_code);
 
-      // TX metrics
+      // TX metrics — menggunakan prioritas: 1) Combine/Combined Output Power, 2) Forward Power, 3) Output Power
       if (cat === 'TX' && val !== null) {
-        if (/^forward\s*power\s*\(w\)/i.test(pName)) {
-          txFwdSum += val;
+        const txFwdPrio = getTxForwardPowerPriority(pName);
+        const siteBestPrio = bestTxFwdPriorityBySite.get(r.site_code);
+        if (txFwdPrio !== null && txFwdPrio === siteBestPrio) {
+          const wattsVal = convertTxPowerToWatts(val, pName, r.unit);
+          txFwdSum += wattsVal;
           txFwdN += 1;
-          st.txFwdSum += val;
+          st.txFwdSum += wattsVal;
           st.txFwdN += 1;
           if (collectDetails) {
             const b = txBucket.get(r.logged_at) ?? { loggedAt: r.logged_at, fwdSum: 0, fwdN: 0, refMax: null, tempMax: null };
-            b.fwdSum += val;
+            b.fwdSum += wattsVal;
             b.fwdN += 1;
             txBucket.set(r.logged_at, b);
           }
-        } else if (/^reflected\s*power/i.test(pName)) {
+        } else if (/^(?:combine\s+)?reflected\s*power/i.test(pName.trim().replace(/\s+/g, ' '))) {
           txRefMax = txRefMax === null ? val : Math.max(txRefMax, val);
           if (collectDetails) {
             const b = txBucket.get(r.logged_at) ?? { loggedAt: r.logged_at, fwdSum: 0, fwdN: 0, refMax: null, tempMax: null };
@@ -1341,8 +1386,15 @@ export function computeOwnMuxAnalytics(params: {
 
       // TX
       const txRows = byCat('TX');
-      const txFwd = txRows.filter((r) => /^forward\s*power\s*\(w\)/i.test(r.parameter_name) && r.numeric_value !== null).map((r) => r.numeric_value!);
-      const txRef = txRows.filter((r) => /^reflected\s*power/i.test(r.parameter_name) && r.numeric_value !== null).map((r) => r.numeric_value!);
+      const siteBestPrio = bestTxFwdPriorityBySite.get(sr.siteCode);
+      const txFwd = txRows
+        .filter((r) => {
+          if (r.numeric_value === null) return false;
+          const prio = getTxForwardPowerPriority(r.parameter_name);
+          return prio !== null && prio === siteBestPrio;
+        })
+        .map((r) => convertTxPowerToWatts(r.numeric_value!, r.parameter_name, r.unit));
+      const txRef = txRows.filter((r) => /^(?:combine\s+)?reflected\s*power/i.test(r.parameter_name.trim().replace(/\s+/g, ' ')) && r.numeric_value !== null).map((r) => r.numeric_value!);
       const txTemps = txRows.filter((r) => /temp|termperature/i.test(r.parameter_name) && r.numeric_value !== null && r.numeric_value > 0 && r.numeric_value < 150).map((r) => r.numeric_value!);
       const txHealth =
         txRows.length === 0

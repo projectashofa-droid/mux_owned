@@ -2,6 +2,7 @@ import type { PostgrestError, SupabaseClient } from '@supabase/supabase-js';
 import { OWN_MUX_STORAGE_BUCKET } from './supabase';
 import {
   extractMetadataFromFileName,
+  isExcludedOwnMuxSite,
   parseOwnMuxLogsheetBuffer,
   type OwnEquipmentBlock,
   type ParsedOwnMuxLogsheet,
@@ -119,6 +120,11 @@ async function ingestParsedOwnLogsheetToDb(
   upsertedReadings: number;
 }> {
   report('upserting_db', `Upsert master site ${parsed.siteCode} (${parsed.cityName})...`);
+  if (isExcludedOwnMuxSite(parsed.siteCode, parsed.cityName)) {
+    throw new Error(
+      `Site ${parsed.siteCode} (${parsed.cityName}) termasuk kategori MUX Sewa dan dikecualikan dari Mux Sendiri. Upload file ini ke aplikasi MUX Sewa.`
+    );
+  }
   const { error: siteError } = await supabase.from('own_tx_sites').upsert(
     {
       site_code: parsed.siteCode,
@@ -542,5 +548,5 @@ export async function fetchStoredOwnBatchSummaries(
     from += pageSize;
   }
 
-  return allRows;
+  return allRows.filter((b) => !isExcludedOwnMuxSite(b.site_code, b.city_name));
 }

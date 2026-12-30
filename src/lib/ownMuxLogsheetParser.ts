@@ -77,6 +77,62 @@ interface ColumnMapping {
 
 const PAD2 = (n: number): string => String(n).padStart(2, '0');
 
+/** Daftar site/kota yang dikecualikan dari Mux Sendiri (masuk ranah MUX Sewa) */
+export const EXCLUDED_OWN_SITE_PREFIXES = ['TX-KND', 'TX-KDI'] as const;
+export const EXCLUDED_OWN_CITY_NAMES = ['kendari'] as const;
+
+export function isExcludedOwnMuxSite(siteCode?: string | null, cityName?: string | null): boolean {
+  const sc = (siteCode ?? '').trim().toUpperCase();
+  const cn = (cityName ?? '').trim().toLowerCase();
+  if (EXCLUDED_OWN_SITE_PREFIXES.some((prefix) => sc === prefix || sc.startsWith(`${prefix}-`))) {
+    return true;
+  }
+  if (EXCLUDED_OWN_CITY_NAMES.some((city) => cn === city || cn.includes(city))) {
+    return true;
+  }
+  return false;
+}
+
+/** Normalisasi label parameter: trim + rapikan spasi ganda */
+export function normalizeMetricLabel(label: string): string {
+  return label.replace(/\r?\n/g, ' ').trim().replace(/\s+/g, ' ');
+}
+
+/**
+ * Menentukan prioritas mapping label TX ke metrik `TX Fwd Avg`:
+ *   1 = Combine Output Power / Combined Output Power
+ *   2 = Forward Power
+ *   3 = Output Power
+ * Mengabaikan label `Output` generik non-power (misal Exciter Output %, PA-1 Output, Output Bitrate).
+ */
+export function getTxForwardPowerPriority(parameterName: string): 1 | 2 | 3 | null {
+  const clean = normalizeMetricLabel(parameterName);
+  if (!clean) return null;
+  // Buang satuan di akhir dalam tanda kurung, misal "(W)", "(kW)", "(Watt)"
+  const base = clean.replace(/\s*\([^)]*\)\s*$/, '').trim();
+
+  if (/^combined?\s+output\s+power$/i.test(base)) return 1;
+  if (/^forward\s+power$/i.test(base)) return 2;
+  if (/^output\s+power$/i.test(base)) return 3;
+  return null;
+}
+
+/**
+ * Konversi nilai daya TX ke satuan Watt (W).
+ * Jika satuan eksplisit `kW` (pada unit atau nama parameter), kalikan 1000.
+ */
+export function convertTxPowerToWatts(
+  value: number,
+  parameterName: string,
+  unit?: string | null
+): number {
+  const unitText = `${unit ?? ''} ${parameterName}`;
+  if (/\(\s*kw\s*\)|\bkw\b/i.test(unitText)) {
+    return Math.round(value * 1000 * 100) / 100;
+  }
+  return value;
+}
+
 const MONTH_NAME_MAP: Record<string, string> = {
   januari: '01',
   january: '01',
@@ -523,8 +579,8 @@ export function parseOwnMuxLogsheetBuffer(
     let hasTs = false;
 
     for (let c = 0; c < maxCols; c++) {
-      const rawEq = String(eqRow[c] ?? '').trim();
-      const rawParam = String(paramRow[c] ?? '').trim();
+      const rawEq = normalizeMetricLabel(String(eqRow[c] ?? ''));
+      const rawParam = normalizeMetricLabel(String(paramRow[c] ?? ''));
 
       if (rawEq) {
         const parsedEq = parseEquipmentHeaderLabel(rawEq);
